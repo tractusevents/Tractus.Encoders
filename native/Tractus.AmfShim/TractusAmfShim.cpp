@@ -157,7 +157,7 @@ private:
 
     static std::string& LastError()
     {
-        static std::string last_error;
+        static thread_local std::string last_error;
         return last_error;
     }
 
@@ -346,7 +346,12 @@ public:
 
         surfaces_.clear();
         context_ = nullptr;
-        AmfRuntime::Release();
+
+        // Context, component and surface destructors all call into the runtime.
+        if (runtime_acquired_)
+        {
+            AmfRuntime::Release();
+        }
     }
 
     int Initialize()
@@ -367,24 +372,36 @@ public:
                     : AmfRuntime::ErrorText());
         }
 
+        runtime_acquired_ = true;
+
         amf::AMFFactory* factory = AmfRuntime::FactoryPtr();
         if (factory == nullptr)
         {
-            AmfRuntime::Release();
             return Fail(TRACTUS_AMF_RUNTIME_UNAVAILABLE, "AMF factory is not available.");
         }
 
         AMF_RESULT result = factory->CreateContext(&context_);
-        if (result != AMF_OK)
+        if (result != AMF_OK || context_ == nullptr)
         {
-            AmfRuntime::Release();
             return Fail(TRACTUS_AMF_RUNTIME_UNAVAILABLE, ResultText("AMF context creation", result));
         }
 
-        result = factory->CreateComponent(context_, component_name, &encoder_);
+#if defined(__linux__)
+        amf::AMFContext1Ptr vulkan_context(context_);
+        if (vulkan_context == nullptr)
+        {
+            return Fail(TRACTUS_AMF_RUNTIME_UNAVAILABLE, "AMF Vulkan context is unavailable.");
+        }
+        result = vulkan_context->InitVulkan(nullptr);
         if (result != AMF_OK)
         {
-            AmfRuntime::Release();
+            return Fail(TRACTUS_AMF_RUNTIME_UNAVAILABLE, ResultText("AMF Vulkan initialization", result));
+        }
+#endif
+
+        result = factory->CreateComponent(context_, component_name, &encoder_);
+        if (result != AMF_OK || encoder_ == nullptr)
+        {
             return Fail(TRACTUS_AMF_ENCODER_UNAVAILABLE, ResultText("AMF encoder creation", result));
         }
 
@@ -400,7 +417,6 @@ public:
         result = encoder_->Init(amf::AMF_SURFACE_NV12, width_, height_);
         if (result != AMF_OK)
         {
-            AmfRuntime::Release();
             return Fail(TRACTUS_AMF_ENCODER_UNAVAILABLE, ResultText("AMF encoder initialization", result));
         }
 
@@ -449,9 +465,12 @@ public:
 
         amf::AMFPlane* y_plane = surface->GetPlane(amf::AMF_PLANE_Y);
         amf::AMFPlane* uv_plane = surface->GetPlane(amf::AMF_PLANE_UV);
-        if (y_plane == nullptr || uv_plane == nullptr)
+        if (y_plane == nullptr || uv_plane == nullptr ||
+            y_plane->GetNative() == nullptr || uv_plane->GetNative() == nullptr ||
+            y_plane->GetHPitch() < width_ || uv_plane->GetHPitch() < width_ ||
+            y_plane->GetHeight() < height_ || uv_plane->GetHeight() < height_ / 2)
         {
-            return Fail(TRACTUS_AMF_ENCODE_FAILED, "AMF NV12 surface did not expose Y and UV planes.");
+            return Fail(TRACTUS_AMF_ENCODE_FAILED, "AMF NV12 host planes are missing or too small.");
         }
 
         ConvertUyvyToNv12(
@@ -463,6 +482,16 @@ public:
             uv_plane->GetHPitch(),
             width_,
             height_);
+
+#if defined(__linux__)
+        // Give AMF a Vulkan surface directly. Submitting host NV12 can make
+        // the Linux runtime take a slower transfer path inside SubmitInput.
+        const AMF_RESULT transfer_result = surface->Convert(amf::AMF_MEMORY_VULKAN);
+        if (transfer_result != AMF_OK)
+        {
+            return Fail(TRACTUS_AMF_ENCODE_FAILED, ResultText("AMF NV12 transfer to Vulkan", transfer_result));
+        }
+#endif
 
         surface->SetPts(frame_index_++);
 
@@ -494,6 +523,21 @@ public:
     }
 
 private:
+    int AllocateHostSurface(amf::AMFSurfacePtr& surface)
+    {
+        const AMF_RESULT result = context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12, width_, height_, &surface);
+        if (result != AMF_OK)
+        {
+            return Fail(TRACTUS_AMF_ENCODE_FAILED, ResultText("AMF NV12 surface allocation", result));
+        }
+        if (surface == nullptr || surface->GetMemoryType() != amf::AMF_MEMORY_HOST)
+        {
+            return Fail(TRACTUS_AMF_ENCODE_FAILED, "AMF did not supply an NV12 host surface.");
+        }
+
+        return TRACTUS_AMF_OK;
+    }
+
     int CreateSurfacePool()
     {
         surfaces_.clear();
@@ -503,11 +547,11 @@ private:
         for (int i = 0; i < SurfacePoolSize; i++)
         {
             amf::AMFSurfacePtr surface;
-            const AMF_RESULT result = context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12, width_, height_, &surface);
-            if (result != AMF_OK || surface == nullptr)
+            const int status = AllocateHostSurface(surface);
+            if (status != TRACTUS_AMF_OK)
             {
                 surfaces_.clear();
-                return Fail(TRACTUS_AMF_ENCODE_FAILED, ResultText("AMF NV12 surface allocation", result));
+                return status;
             }
 
             if (surface->GetPlane(amf::AMF_PLANE_Y) == nullptr || surface->GetPlane(amf::AMF_PLANE_UV) == nullptr)
@@ -529,7 +573,23 @@ private:
             return Fail(TRACTUS_AMF_ENCODE_FAILED, "AMF surface pool is empty.");
         }
 
-        surface = surfaces_[next_surface_index_];
+        // AMF may replace the host planes with device handles on submission.
+        // The old pixels are discarded. Ask AMF for host storage instead of
+        // downloading the old frame, and keep the slot intact on failure.
+        auto& slot = surfaces_[next_surface_index_];
+        if (slot->GetMemoryType() != amf::AMF_MEMORY_HOST)
+        {
+            amf::AMFSurfacePtr replacement;
+            const int status = AllocateHostSurface(replacement);
+            if (status != TRACTUS_AMF_OK)
+            {
+                return status;
+            }
+
+            slot = replacement;
+        }
+
+        surface = slot;
         next_surface_index_ = (next_surface_index_ + 1) % surfaces_.size();
         return TRACTUS_AMF_OK;
     }
@@ -647,6 +707,7 @@ private:
     std::vector<amf::AMFSurfacePtr> surfaces_;
     size_t next_surface_index_ = 0;
 
+    bool runtime_acquired_ = false;
     amf::AMFContextPtr context_;
     amf::AMFComponentPtr encoder_;
 };
